@@ -1,0 +1,821 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>食材消消乐 · 三消堆叠（原创 Demo）</title>
+  <style>
+    html, body {
+      margin: 0; padding: 0; height: 100%;
+      background: #11161f;
+      font-family: system-ui, -apple-system, "PingFang SC", sans-serif;
+      overflow: hidden;
+      -webkit-tap-highlight-color: transparent;
+    }
+    #wrap {
+      display: flex; align-items: center; justify-content: center;
+      width: 100vw; height: 100vh;
+    }
+    #game {
+      display: block;
+      background: #1b2436;
+      box-shadow: 0 8px 40px rgba(0,0,0,0.5);
+      touch-action: none;
+    }
+  </style>
+  <script src="https://cdn.applixir.com/applixir.sdk.5.0.js" async></script>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="game"></canvas>
+  </div>
+
+  <script>
+/* ===== inlined: js/level.js ===== */
+// level.js —— 关卡生成器 + 可解性校验（原创实现，规则复刻自“多层图块三消/卡槽满则失败”玩法机制）
+// 对应 replication-plan.md §4.2 数值：8 种图案、每种数量为 3 的倍数、3 的倍数总牌数、多层遮挡。
+
+// 8 种图案类型（首版）。仅为逻辑标识，实际牌面由 game.js 用代码绘制几何形 + 系统 emoji，无任何外部素材。
+const ICON_TYPES = ['T0', 'T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'];
+
+// 牌面逻辑尺寸（绘制坐标系内的像素）。半格偏移用于制造叠层遮挡。
+const CARD_W = 56;
+const CARD_H = 56;
+
+// 简单可重复随机数（便于同一关卡可复现）。
+function makeRng(seed) {
+  let s = seed >>> 0 || 1;
+  return function rng() {
+    s ^= s << 13; s >>>= 0;
+    s ^= s >> 17;
+    s ^= s << 5; s >>>= 0;
+    return (s >>> 0) / 4294967296;
+  };
+}
+
+function shuffleInPlace(arr, rng) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+  }
+  return arr;
+}
+
+// 两张牌矩形重叠面积 / 下层牌面积 > 0.15 视为被压住（§4.2 遮挡判定）。
+function overlapRatio(a, b) {
+  const x1 = Math.max(a.x, b.x);
+  const y1 = Math.max(a.y, b.y);
+  const x2 = Math.min(a.x + a.w, b.x + b.w);
+  const y2 = Math.min(a.y + a.h, b.y + b.h);
+  if (x2 <= x1 || y2 <= y1) return 0;
+  const inter = (x2 - x1) * (y2 - y1);
+  return inter / (a.w * a.h);
+}
+
+// 生成候选坐标：每层一个网格，逐层做半格偏移制造遮挡。
+function buildPositions(layers, cols, rows, originX, originY, gapX, gapY) {
+  const positions = [];
+  for (let layer = 0; layer < layers; layer++) {
+    const offX = (layer % 2) * (CARD_W * 0.5);
+    const offY = Math.floor(layer / 2) * (CARD_H * 0.5);
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        positions.push({
+          layer,
+          x: originX + offX + c * gapX,
+          y: originY + offY + r * gapY,
+          w: CARD_W,
+          h: CARD_H,
+        });
+      }
+    }
+  }
+  return positions;
+}
+
+// 计算某张牌当前被哪些“仍在棋盘上”的更高层牌覆盖。
+function computeCoveredBy(card, board) {
+  const ids = [];
+  for (const other of board) {
+    if (other === card) continue;
+    if (other.state !== 'idle') continue;
+    if (other.layer <= card.layer) continue;
+    if (overlapRatio(card, other) > 0.15) ids.push(other.id);
+  }
+  return ids;
+}
+
+// 可解性校验：贪心模拟——反复取顶层可点牌入槽并就地三消，看能否清空。多次随机重试。
+function isSolvable(spec) {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const rng = makeRng(spec.seed + attempt * 7919);
+    const board = spec.cards.map((c) => ({ ...c, state: 'idle' }));
+    const slot = [];
+    let guard = board.length * 20;
+    while (guard-- > 0) {
+      const clickable = board.filter(
+        (c) => c.state === 'idle' && computeCoveredBy(c, board).length === 0
+      );
+      if (clickable.length === 0) break;
+      // 优先选择能立刻凑成三连的图案，否则随机。
+      const counts = {};
+      for (const s of slot) counts[s.iconType] = (counts[s.iconType] || 0) + 1;
+      let pick = clickable.find((c) => (counts[c.iconType] || 0) === 2);
+      if (!pick) pick = clickable[Math.floor(rng() * clickable.length)];
+      pick.state = 'inslot';
+      slot.push(pick);
+      // 三消结算
+      const cnt = {};
+      for (const s of slot) cnt[s.iconType] = (cnt[s.iconType] || 0) + 1;
+      for (const t of Object.keys(cnt)) {
+        if (cnt[t] >= 3) {
+          let removed = 0;
+          for (let i = slot.length - 1; i >= 0 && removed < 3; i--) {
+            if (slot[i].iconType === t) { slot[i].state = 'removed'; slot.splice(i, 1); removed++; }
+          }
+        }
+      }
+      if (slot.length > 7) break; // 槽位溢出，本次模拟失败
+    }
+    const remaining = board.filter((c) => c.state === 'idle' || c.state === 'inslot').length;
+    if (remaining === 0) return true;
+  }
+  return false;
+}
+
+// 生成一关。level 从 1 开始。返回 { cards, seed, iconCount }。
+function generateLevel(level, seed) {
+  // §4.2 难度递增：每 5 关增加一种压力变量（图案种类 +1、总牌数 +18、层数 +1）。
+  const tier = Math.floor((level - 1) / 5);
+  const iconCount = Math.min(ICON_TYPES.length, 8 + tier); // 这里 8 已是上限，保持 8 种
+  const layers = level === 1 ? 3 : Math.min(5, 4 + Math.floor((level - 2) / 6));
+  // 牌组数（每组 3 张同图案）。第 1 关 12 组=36 张。
+  let groups = level === 1 ? 12 : 18 + tier * 6;
+  // 候选坐标布局
+  const cols = 7, rows = 5;
+  const gapX = CARD_W * 0.62, gapY = CARD_H * 0.62;
+  const originX = 28, originY = 28;
+
+  for (let regen = 0; regen < 40; regen++) {
+    const rng = makeRng((seed || 1) + regen * 104729 + level * 31);
+    const positions = shuffleInPlace(buildPositions(layers, cols, rows, originX, originY, gapX, gapY), rng);
+    const totalCards = groups * 3;
+    if (positions.length < totalCards) { groups = Math.floor(positions.length / 3); continue; }
+
+    // 构造图案袋：每种图案数量为 3 的倍数，总和 = totalCards。
+    const bag = [];
+    let remainGroups = groups;
+    let ti = 0;
+    while (remainGroups > 0) {
+      const type = ICON_TYPES[ti % iconCount];
+      bag.push(type, type, type);
+      remainGroups--; ti++;
+    }
+    shuffleInPlace(bag, rng);
+
+    const cards = [];
+    for (let i = 0; i < totalCards; i++) {
+      const p = positions[i];
+      cards.push({
+        id: i,
+        iconType: bag[i],
+        layer: p.layer,
+        x: p.x, y: p.y, w: p.w, h: p.h,
+        coveredBy: [],
+        state: 'idle',
+      });
+    }
+    const spec = { cards, seed: (seed || 1) + level, iconCount, layers };
+    if (isSolvable(spec)) return spec;
+  }
+  // 兜底：返回最后一次生成（玩家可用洗牌道具自救）。
+  return { cards: [], seed: seed || 1, iconCount, layers, unsolvable: true };
+}
+
+// 暴露到全局（浏览器）与 module（微信复用）。
+const LevelAPI = { ICON_TYPES, CARD_W, CARD_H, generateLevel, computeCoveredBy, overlapRatio, makeRng, shuffleInPlace, isSolvable };
+if (typeof window !== 'undefined') window.LevelAPI = LevelAPI;
+if (typeof module !== 'undefined' && module.exports) module.exports = LevelAPI;
+
+  </script>
+  <script>
+/* ===== inlined: js/ad-web.js ===== */
+// ad-web.js —— Web 激励视频中介层（IAA），真实接入 AppLixir HTML5 Rewarded Video。
+// 统一接口 showRewardedVideo(scene) → Promise<{ok, simulated}>，与微信版 ad.js 同签名，
+// 供 game.js 直接调用（零微信主体）。SDK 由 dist/index.html 的 <head> 外链加载：
+//   https://cdn.applixir.com/applixir.sdk.5.0.js  → 暴露全局 window.invokeApplixirVideo()
+// 发奖：adViewed（完整观看）→ resolve ok=true。
+// 降级：adError / fallback（无填充）→ resolve ok=false，不报错，游戏照常可玩。
+
+(function () {
+  // AppLixir 账户占位：上线前在 https://applixir.com 控制台替换为真实 accountId / zoneId。
+  var APPLIXIR_APP_ID = 'APPLIXIR_APP_ID';
+  var APPLIXIR_ZONE_ID = 1;
+
+  function sdkReady() {
+    return typeof window !== 'undefined' && typeof window.invokeApplixirVideo === 'function';
+  }
+
+  function showRewardedVideo(scene) {
+    if (sdkReady()) {
+      return new Promise(function (resolve) {
+        var settled = false;
+        function done(ok) {
+          if (settled) return;
+          settled = true;
+          resolve({ ok: ok, simulated: false });
+        }
+        try {
+          window.invokeApplixirVideo({
+            zoneId: APPLIXIR_ZONE_ID,
+            accountId: APPLIXIR_APP_ID,
+            userId: 'web-' + scene,
+            adViewed: function () { done(true); },   // 完整观看激励视频 → 发奖
+            adFinished: function () { /* 广告容器关闭，等待 adViewed 决定是否发奖 */ },
+            adError: function () { done(false); },    // 播放/网络错误 → 降级，不发奖
+            fallback: function () { done(false); },   // 无广告填充 → 降级，不发奖
+          });
+        } catch (e) {
+          done(false);
+        }
+      });
+    }
+
+    // SDK 未加载（离线 / 被广告拦截器拦掉 / 本地 file:// 打开）→ 模拟一段播放后成功，
+    // 保证本地可玩与 IAA 闭环可测；真机联网时走上面的真实 AppLixir 链路。
+    return new Promise(function (resolve) {
+      if (typeof window !== 'undefined' && window.__SOLOCO_ON_AD__) window.__SOLOCO_ON_AD__(scene);
+      setTimeout(function () { resolve({ ok: true, simulated: true }); }, 600);
+    });
+  }
+
+  var AdService = {
+    showRewardedVideo: showRewardedVideo,
+    network: 'applixir',
+    APPLIXIR_APP_ID: APPLIXIR_APP_ID,
+    APPLIXIR_ZONE_ID: APPLIXIR_ZONE_ID,
+  };
+  if (typeof window !== 'undefined') window.AdService = AdService;
+  if (typeof module !== 'undefined' && module.exports) module.exports = AdService;
+})();
+
+  </script>
+  <script>
+/* ===== inlined: js/core.js ===== */
+// core.js —— 纯逻辑核心（无渲染），浏览器版与微信版共用。
+// 实现 replication-plan.md §4.1 状态机与 §4.2 数值、§4.4 IAA 道具次数。
+// 状态机：Ready → Playing → Resolve → RefreshBoard → Playing；清空→Win；槽满7且无消→Fail；Fail→Revive/Restart。
+
+(function () {
+  const Level = (typeof window !== 'undefined' && window.LevelAPI) ||
+    (typeof require !== 'undefined' ? require('./level.js') : null);
+
+  const SLOT_MAX = 7; // §4.1 槽位上限固定 7
+
+  function GameCore() {
+    this.state = 'Ready';
+    this.level = 1;
+    this.seed = (Date.now() & 0xffffffff) >>> 0;
+    this.board = [];
+    this.slot = [];
+    this.score = 0; // 三连消除累计得分
+    this.restartCount = 0;
+    this.resetItems();
+  }
+
+  GameCore.prototype.resetItems = function () {
+    // §4.4 每局默认：撤销1、洗牌1、复活0；广告可加：洗牌+1(最多2)、撤销+1(最多1)、复活1。
+    this.items = { undo: 1, shuffle: 1, revive: 0 };
+    this.adShuffleUsed = 0;
+    this.adUndoUsed = 0;
+    this.reviveUsed = 0;
+    this.tapHistory = []; // 用于撤销
+  };
+
+  // startGame：初始化指定关卡，进入 Playing。
+  GameCore.prototype.start = function (level) {
+    this.state = 'Ready';
+    if (typeof level === 'number') this.level = level;
+    this.resetItems();
+    this.score = 0;
+    const spec = Level.generateLevel(this.level, this.seed);
+    this.board = spec.cards.map((c) => ({ ...c }));
+    this.slot = [];
+    this.refreshCoverage();
+    this.state = 'Playing';
+    return spec;
+  };
+
+  // 重开本关（重置牌堆/槽位/道具，重新生成同难度）。
+  GameCore.prototype.restart = function () {
+    this.restartCount++;
+    this.seed = (this.seed * 1103515245 + 12345) >>> 0; // 换一个布局
+    return this.start(this.level);
+  };
+
+  GameCore.prototype.refreshCoverage = function () {
+    for (const c of this.board) {
+      if (c.state !== 'idle') { c.coveredBy = []; continue; }
+      c.coveredBy = Level.computeCoveredBy(c, this.board);
+    }
+  };
+
+  GameCore.prototype.getClickable = function () {
+    return this.board.filter((c) => c.state === 'idle' && c.coveredBy.length === 0);
+  };
+
+  // 顶层倒序命中测试：返回点击到的可点牌或 null。
+  GameCore.prototype.hitTest = function (px, py) {
+    const clickable = this.getClickable();
+    // 高层优先
+    clickable.sort((a, b) => b.layer - a.layer);
+    for (const c of clickable) {
+      if (px >= c.x && px <= c.x + c.w && py >= c.y && py <= c.y + c.h) return c;
+    }
+    return null;
+  };
+
+  // 点牌入槽 → 结算三消 → 刷新遮挡 → 判定胜负。返回事件对象供渲染层做反馈。
+  GameCore.prototype.tapCard = function (card) {
+    if (this.state !== 'Playing') return { ok: false };
+    if (!card || card.state !== 'idle' || card.coveredBy.length !== 0) return { ok: false };
+    if (this.slot.length >= SLOT_MAX) return { ok: false, slotFull: true };
+
+    this.state = 'Resolve';
+    card.state = 'inslot';
+    this.slot.push(card);
+    this.tapHistory.push(card.id);
+
+    const removed = this.checkMatch();
+    this.refreshCoverage();
+
+    const result = this.checkWinLose();
+    if (this.state === 'Resolve') this.state = 'Playing';
+    return { ok: true, removedType: removed, result: result };
+  };
+
+  // checkMatch / 三消判定：任一 iconType 在槽位达到 3 即移除 3 张；多组按从左到右；移除后向左压缩。
+  GameCore.prototype.checkMatch = function () {
+    let removedType = null;
+    let again = true;
+    while (again) {
+      again = false;
+      const cnt = {};
+      for (const s of this.slot) cnt[s.iconType] = (cnt[s.iconType] || 0) + 1;
+      // 从左到右扫描第一个达到 3 的类型
+      for (let i = 0; i < this.slot.length; i++) {
+        const t = this.slot[i].iconType;
+        if (cnt[t] >= 3) {
+          let removed = 0;
+          for (let j = 0; j < this.slot.length && removed < 3; ) {
+            if (this.slot[j].iconType === t) {
+              this.slot[j].state = 'removed';
+              this.slot.splice(j, 1); // 向左压缩
+              removed++;
+            } else j++;
+          }
+          removedType = t;
+          this.score += 1; // 每消除一组三连 +1
+          again = true;
+          break;
+        }
+      }
+    }
+    return removedType;
+  };
+
+  // update：单步更新（供渲染层在每帧调用做状态同步）。这里逻辑驱动为事件式，update 仅刷新遮挡。
+  GameCore.prototype.update = function () {
+    if (this.state === 'Playing') this.refreshCoverage();
+  };
+
+  // 胜负判定（§4.1）：棋盘清空→Win；Resolve 后槽位=7 且无任意类型达 3→Fail。
+  GameCore.prototype.checkWinLose = function () {
+    const remaining = this.board.filter((c) => c.state === 'idle').length;
+    if (remaining === 0 && this.slot.length === 0) {
+      this.state = 'Win';
+      return 'Win';
+    }
+    if (this.slot.length >= SLOT_MAX) {
+      const cnt = {};
+      for (const s of this.slot) cnt[s.iconType] = (cnt[s.iconType] || 0) + 1;
+      const hasTriple = Object.keys(cnt).some((t) => cnt[t] >= 3);
+      if (!hasTriple) {
+        this.state = 'Fail';
+        return 'Fail';
+      }
+    }
+    return null;
+  };
+
+  // gameOver：进入失败结算（供外部显式调用/测试）。
+  GameCore.prototype.gameOver = function () {
+    this.state = 'Fail';
+    return 'Fail';
+  };
+
+  // 复活（IAA）：移除槽位最后 3 张未成组卡牌并退回棋盘可点区，至少腾 3 格。每局最多 1 次。
+  GameCore.prototype.revive = function () {
+    if (this.reviveUsed >= 1) return { ok: false, reason: 'used' };
+    this.reviveUsed++;
+    const back = this.slot.splice(Math.max(0, this.slot.length - 3), 3);
+    for (const c of back) {
+      c.state = 'idle';
+      c.layer = 99; // 退回到最顶层，保证可点
+    }
+    this.refreshCoverage();
+    this.state = 'Playing';
+    return { ok: true, returned: back.length };
+  };
+
+  // 洗牌：只重排棋盘中未入槽卡牌的图案，不动槽位（§4.4）。free 用免费次数，ad 用广告次数。
+  GameCore.prototype.shuffleBoard = function (source) {
+    if (source === 'free') {
+      if (this.items.shuffle <= 0) return { ok: false, reason: 'no_free' };
+      this.items.shuffle--;
+    } else { // ad
+      if (this.adShuffleUsed >= 2) return { ok: false, reason: 'ad_limit' };
+      this.adShuffleUsed++;
+    }
+    const idle = this.board.filter((c) => c.state === 'idle');
+    const types = idle.map((c) => c.iconType);
+    Level.shuffleInPlace(types, Level.makeRng((this.seed ^ (Date.now() & 0xffff)) >>> 0));
+    idle.forEach((c, i) => { c.iconType = types[i]; });
+    this.refreshCoverage();
+    return { ok: true };
+  };
+
+  // 撤销：把最后一张入槽牌退回棋盘。free/ad 两种来源。
+  GameCore.prototype.undo = function (source) {
+    if (source === 'free') {
+      if (this.items.undo <= 0) return { ok: false, reason: 'no_free' };
+      this.items.undo--;
+    } else {
+      if (this.adUndoUsed >= 1) return { ok: false, reason: 'ad_limit' };
+      this.adUndoUsed++;
+    }
+    if (this.slot.length === 0) return { ok: false, reason: 'empty' };
+    const c = this.slot.pop();
+    c.state = 'idle';
+    c.layer = 99;
+    this.refreshCoverage();
+    if (this.state === 'Fail') this.state = 'Playing';
+    return { ok: true };
+  };
+
+  GameCore.SLOT_MAX = SLOT_MAX;
+  if (typeof window !== 'undefined') window.GameCore = GameCore;
+  if (typeof module !== 'undefined' && module.exports) module.exports = GameCore;
+})();
+
+  </script>
+  <script>
+/* ===== inlined: js/game.js ===== */
+// game.js —— 浏览器 HTML5 版主程：Canvas 渲染 + 输入 + requestAnimationFrame 循环 + IAA 钩子。
+// 暴露具名函数：startGame() / handleTap() / checkMatch() / update() / gameOver() / restart()。
+// 美术 100% 原创：仅用代码绘制圆角色块 + 系统 emoji 作牌面图案，无任何外部素材文件/IP。
+
+(function () {
+  // ---- 原创牌面主题：纯色块 + 系统 emoji（“厨房食材”题材，避免羊主题与任何 IP）----
+  const THEME = {
+    T0: { color: '#ff6b6b', glyph: '🍅' }, // 🍅
+    T1: { color: '#ffa94d', glyph: '🥕' }, // 🥕
+    T2: { color: '#ffd43b', glyph: '🍋' }, // 🍋
+    T3: { color: '#9775fa', glyph: '🍇' }, // 🍇
+    T4: { color: '#4dabf7', glyph: '🫐' }, // 🫐
+    T5: { color: '#51cf66', glyph: '🥦' }, // 🥦
+    T6: { color: '#fcc419', glyph: '🌽' }, // 🌽
+    T7: { color: '#e599f7', glyph: '🍄' }, // 🍄
+  };
+
+  let canvas, ctx, core;
+  let scale = 1, boardOffX = 0, boardOffY = 0;
+  let slotRects = [], buttons = [];
+  let toast = null, toastUntil = 0;
+  let flash = []; // 消除闪光反馈
+
+  const BOARD_W = 28 + 7 * (56 * 0.62) + 56; // 与 level.js 布局对应的逻辑宽
+  const BOARD_H = 28 + 5 * (56 * 0.62) + 56 + 60; // 含偏移余量
+
+  function init() {
+    canvas = document.getElementById('game');
+    ctx = canvas.getContext('2d');
+    core = new window.GameCore();
+    resize();
+    window.addEventListener('resize', resize);
+    canvas.addEventListener('click', onPointer);
+    canvas.addEventListener('touchstart', onTouch, { passive: false });
+    startGame();
+    requestAnimationFrame(loop);
+  }
+
+  function resize() {
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = Math.min(window.innerWidth, 480);
+    const cssH = Math.min(window.innerHeight, 800);
+    canvas.style.width = cssW + 'px';
+    canvas.style.height = cssH + 'px';
+    canvas.width = Math.floor(cssW * dpr);
+    canvas.height = Math.floor(cssH * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    canvas._cssW = cssW; canvas._cssH = cssH;
+    // 棋盘缩放与居中
+    const usableH = cssH - 200; // 顶部 HUD + 底部槽位/按钮
+    scale = Math.min(cssW / BOARD_W, usableH / BOARD_H);
+    boardOffX = (cssW - BOARD_W * scale) / 2;
+    boardOffY = 70;
+    layoutUi(cssW, cssH);
+  }
+
+  function layoutUi(w, h) {
+    // 底部 7 槽位
+    slotRects = [];
+    const n = window.GameCore.SLOT_MAX;
+    const pad = 8;
+    const cell = Math.min(46, (w - pad * (n + 1)) / n);
+    const totalW = n * cell + pad * (n - 1);
+    const sx = (w - totalW) / 2;
+    const sy = h - 120;
+    for (let i = 0; i < n; i++) {
+      slotRects.push({ x: sx + i * (cell + pad), y: sy, w: cell, h: cell });
+    }
+    // 按钮：洗牌 / 撤销
+    buttons = [
+      { id: 'shuffle', label: '洗牌', x: w / 2 - 110, y: h - 58, w: 100, h: 42 },
+      { id: 'undo', label: '撤销', x: w / 2 + 10, y: h - 58, w: 100, h: 42 },
+    ];
+  }
+
+  // ---- 暴露的具名函数 ----
+  function startGame() {
+    core.start(1);
+    showToast('点亮顶层卡牌，三连消除！', 1500);
+  }
+  function restart() {
+    core.restart();
+    flash = [];
+    showToast('已重开本关', 1200);
+  }
+  function gameOver() {
+    core.gameOver();
+  }
+  // checkMatch / update 转发到核心，供外部与测试引用。
+  function checkMatch() { return core.checkMatch(); }
+  function update() { core.update(); }
+
+  // handleTap：把屏幕坐标换算到逻辑坐标，命中顶层可点牌并入槽。
+  function handleTap(px, py) {
+    if (core.state === 'Win' || core.state === 'Fail') {
+      handleOverlayTap(px, py);
+      return;
+    }
+    // 按钮
+    for (const b of buttons) {
+      if (inRect(px, py, b)) { onButton(b.id); return; }
+    }
+    if (core.state !== 'Playing') return;
+    const lx = (px - boardOffX) / scale;
+    const ly = (py - boardOffY) / scale;
+    const card = core.hitTest(lx, ly);
+    if (!card) return;
+    const r = core.tapCard(card);
+    if (r.ok && r.removedType) {
+      flash.push({ until: performance.now() + 260 });
+      showToast('三连消除 +1', 700);
+    }
+    if (r.slotFull) showToast('槽位已满！', 900);
+    if (r.result === 'Win') showToast('过关！', 1500);
+  }
+
+  function onPointer(e) {
+    const rect = canvas.getBoundingClientRect();
+    handleTap(e.clientX - rect.left, e.clientY - rect.top);
+  }
+  function onTouch(e) {
+    e.preventDefault();
+    const t = e.changedTouches[0];
+    const rect = canvas.getBoundingClientRect();
+    handleTap(t.clientX - rect.left, t.clientY - rect.top);
+  }
+
+  function onButton(id) {
+    if (id === 'shuffle') {
+      const r = core.shuffleBoard('free');
+      if (r.ok) { showToast('已洗牌（免费）', 900); return; }
+      // 免费用完 → 看广告洗牌（IAA 钩子）
+      window.AdService.showRewardedVideo('shuffle').then((res) => {
+        if (res.ok) {
+          const r2 = core.shuffleBoard('ad');
+          showToast(r2.ok ? (res.simulated ? '广告洗牌(模拟)成功' : '广告洗牌成功') : '本局广告洗牌已达上限', 1100);
+        } else showToast('广告未完成，未发放奖励', 1100);
+      });
+    } else if (id === 'undo') {
+      const r = core.undo('free');
+      if (r.ok) { showToast('已撤销（免费）', 900); return; }
+      window.AdService.showRewardedVideo('shuffle').then((res) => {
+        if (res.ok) {
+          const r2 = core.undo('ad');
+          showToast(r2.ok ? '广告撤销成功' : '本局广告撤销已达上限', 1100);
+        } else showToast('广告未完成，未发放奖励', 1100);
+      });
+    }
+  }
+
+  // 失败/胜利覆盖层点击：复活 / 重开 / 下一关
+  let overlayBtns = [];
+  function handleOverlayTap(px, py) {
+    for (const b of overlayBtns) {
+      if (inRect(px, py, b)) { b.action(); return; }
+    }
+  }
+
+  // ---- 渲染循环 ----
+  function loop(t) {
+    update();
+    render(t);
+    requestAnimationFrame(loop);
+  }
+
+  function render(t) {
+    const w = canvas._cssW, h = canvas._cssH;
+    ctx.clearRect(0, 0, w, h);
+    // 背景
+    const g = ctx.createLinearGradient(0, 0, 0, h);
+    g.addColorStop(0, '#2b3a55'); g.addColorStop(1, '#1b2436');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+
+    drawHud(w);
+    drawBoard();
+    drawSlots();
+    drawButtons();
+    drawToast(w, h, t);
+
+    if (core.state === 'Win') drawOverlay(w, h, 'win');
+    else if (core.state === 'Fail') drawOverlay(w, h, 'fail');
+    else overlayBtns = [];
+  }
+
+  function drawHud(w) {
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 18px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('食材消消乐 · 第 ' + core.level + ' 关', 16, 32);
+    const remain = core.board.filter((c) => c.state === 'idle').length;
+    ctx.textAlign = 'right';
+    ctx.font = '14px system-ui, sans-serif';
+    ctx.fillText('剩余 ' + remain + ' 张', w - 16, 32);
+    ctx.fillText('槽位 ' + core.slot.length + '/' + window.GameCore.SLOT_MAX, w - 16, 52);
+  }
+
+  function drawBoard() {
+    const clickableIds = new Set(core.getClickable().map((c) => c.id));
+    // 低层先画
+    const cards = core.board.filter((c) => c.state === 'idle').slice().sort((a, b) => a.layer - b.layer);
+    for (const c of cards) {
+      const x = boardOffX + c.x * scale;
+      const y = boardOffY + c.y * scale;
+      const cw = c.w * scale, ch = c.h * scale;
+      const clickable = clickableIds.has(c.id);
+      drawCard(x, y, cw, ch, c.iconType, clickable);
+    }
+  }
+
+  function drawCard(x, y, w, h, type, clickable) {
+    const th = THEME[type] || { color: '#888', glyph: '?' };
+    ctx.save();
+    roundRect(x, y, w, h, 8);
+    ctx.fillStyle = clickable ? th.color : shade(th.color, -0.45);
+    ctx.fill();
+    ctx.lineWidth = clickable ? 3 : 1.5;
+    ctx.strokeStyle = clickable ? '#ffffff' : 'rgba(0,0,0,0.35)';
+    ctx.stroke();
+    // 系统 emoji 图案
+    ctx.globalAlpha = clickable ? 1 : 0.5;
+    ctx.font = Math.floor(h * 0.55) + 'px system-ui, "Apple Color Emoji", "Segoe UI Emoji"';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(th.glyph, x + w / 2, y + h / 2 + 1);
+    ctx.restore();
+  }
+
+  function drawSlots() {
+    for (let i = 0; i < slotRects.length; i++) {
+      const r = slotRects[i];
+      roundRect(r.x, r.y, r.w, r.h, 6);
+      ctx.fillStyle = 'rgba(255,255,255,0.08)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+      ctx.lineWidth = 1.5; ctx.stroke();
+      const c = core.slot[i];
+      if (c) drawCard(r.x + 2, r.y + 2, r.w - 4, r.h - 4, c.iconType, true);
+    }
+  }
+
+  function drawButtons() {
+    for (const b of buttons) {
+      roundRect(b.x, b.y, b.w, b.h, 8);
+      ctx.fillStyle = '#3b5bdb'; ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 15px system-ui, sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      const sub = b.id === 'shuffle' ? core.items.shuffle : core.items.undo;
+      ctx.fillText(b.label + '(' + sub + ')', b.x + b.w / 2, b.y + b.h / 2);
+    }
+  }
+
+  function drawOverlay(w, h, kind) {
+    ctx.fillStyle = 'rgba(0,0,0,0.62)';
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = '#fff';
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 30px system-ui, sans-serif';
+    ctx.fillText(kind === 'win' ? '过关！' : '槽位已满，失败', w / 2, h / 2 - 80);
+    ctx.font = '15px system-ui, sans-serif';
+    overlayBtns = [];
+    if (kind === 'fail') {
+      addOverlayBtn(w / 2 - 90, h / 2 - 20, 180, 48, '看广告复活', '#fa5252', () => {
+        window.AdService.showRewardedVideo('revive').then((res) => {
+          if (res.ok) {
+            const r = core.revive();
+            showToast(r.ok ? (res.simulated ? '复活成功(模拟广告)' : '复活成功') : '本局已用过复活', 1200);
+          } else showToast('广告未完成，无法复活', 1200);
+        });
+      });
+      addOverlayBtn(w / 2 - 90, h / 2 + 42, 180, 46, '重开本关', '#495057', () => restart());
+    } else {
+      addOverlayBtn(w / 2 - 90, h / 2 - 10, 180, 48, '下一关', '#37b24d', () => {
+        core.level++; core.start(core.level);
+      });
+      addOverlayBtn(w / 2 - 90, h / 2 + 50, 180, 46, '重玩本关', '#495057', () => restart());
+    }
+    for (const b of overlayBtns) {
+      roundRect(b.x, b.y, b.w, b.h, 10);
+      ctx.fillStyle = b.color; ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 17px system-ui, sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2);
+    }
+  }
+
+  function addOverlayBtn(x, y, w, h, label, color, action) {
+    overlayBtns.push({ x, y, w, h, label, color, action });
+  }
+
+  function drawToast(w, h, t) {
+    if (!toast || performance.now() > toastUntil) return;
+    ctx.save();
+    ctx.globalAlpha = 0.92;
+    ctx.fillStyle = 'rgba(0,0,0,0.75)';
+    const tw = ctx.measureText(toast).width + 40;
+    roundRect(w / 2 - tw / 2, 78, tw, 36, 18);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 15px system-ui, sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(toast, w / 2, 96);
+    ctx.restore();
+  }
+
+  // ---- 工具 ----
+  function showToast(msg, ms) { toast = msg; toastUntil = performance.now() + (ms || 1000); }
+  function inRect(px, py, r) { return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h; }
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function shade(hex, amt) {
+    const n = parseInt(hex.slice(1), 16);
+    let r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+    r = Math.max(0, Math.min(255, Math.round(r + r * amt)));
+    g = Math.max(0, Math.min(255, Math.round(g + g * amt)));
+    b = Math.max(0, Math.min(255, Math.round(b + b * amt)));
+    return 'rgb(' + r + ',' + g + ',' + b + ')';
+  }
+
+  // 暴露到全局，便于手动验证 / 自动化引用。
+  window.startGame = startGame;
+  window.restart = restart;
+  window.gameOver = gameOver;
+  window.checkMatch = checkMatch;
+  window.update = update;
+  window.handleTap = handleTap;
+  window.__getCore = function () { return core; };
+  // 仅用于自动化验证：把棋盘逻辑坐标换算为画布屏幕坐标。
+  window.__l2s = function (lx, ly) { return { x: boardOffX + lx * scale, y: boardOffY + ly * scale }; };
+
+  if (typeof window !== 'undefined') {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+    else init();
+  }
+})();
+
+  </script>
+</body>
+</html>
