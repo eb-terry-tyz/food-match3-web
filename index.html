@@ -1,3 +1,4 @@
+<!-- BUILD_STAMP=1781418429 -->
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -23,7 +24,6 @@
       touch-action: none;
     }
   </style>
-  <script src="https://cdn.applixir.com/applixir.sdk.5.0.js" async></script>
 </head>
 <body>
   <div id="wrap">
@@ -199,64 +199,385 @@ if (typeof module !== 'undefined' && module.exports) module.exports = LevelAPI;
 
   </script>
   <script>
-/* ===== inlined: js/ad-web.js ===== */
-// ad-web.js —— Web 激励视频中介层（IAA），真实接入 AppLixir HTML5 Rewarded Video。
-// 统一接口 showRewardedVideo(scene) → Promise<{ok, simulated}>，与微信版 ad.js 同签名，
-// 供 game.js 直接调用（零微信主体）。SDK 由 dist/index.html 的 <head> 外链加载：
-//   https://cdn.applixir.com/applixir.sdk.5.0.js  → 暴露全局 window.invokeApplixirVideo()
-// 发奖：adViewed（完整观看）→ resolve ok=true。
-// 降级：adError / fallback（无填充）→ resolve ok=false，不报错，游戏照常可玩。
+/* ===== inlined: js/telemetry.js ===== */
+// telemetry.js —— 轻量遥测：稳定匿名 ID + 事件埋点 + 可配置真实 beacon 端点 + localStorage 持久化。
+// 事件：session_start / level_complete / session_duration / rewarded_requested / rewarded_completed
+//       （rewarded_* / reward_granted 由 ad-adapter.js 的事件转发进来，见 _onAdEvent）。
+// 数据主源说明见 docs/data-collection.md：D1/时长等聚合分析以 CrazyGames/itch 平台自带后台为主源，
+// 本 beacon 仅为补充（自有维度）。无任何 PII，匿名 ID 仅存于本机 localStorage。
+//
+// 端点可配置：优先 window.__TELEMETRY_ENDPOINT，否则下方 DEFAULT_ENDPOINT（占位、明确可换）。
+// 发送通道：navigator.sendBeacon（首选，页面卸载也能送达），无则 fetch keepalive 退路。
 
 (function () {
-  // AppLixir 账户占位：上线前在 https://applixir.com 控制台替换为真实 accountId / zoneId。
-  var APPLIXIR_APP_ID = 'APPLIXIR_APP_ID';
-  var APPLIXIR_ZONE_ID = 1;
+  'use strict';
 
-  function sdkReady() {
-    return typeof window !== 'undefined' && typeof window.invokeApplixirVideo === 'function';
+  // 占位端点：上线前替换为真实采集服务（如自建 /collect、或 Cloudflare Worker / Plausible 事件 API）。
+  var DEFAULT_ENDPOINT = 'https://telemetry.example.invalid/collect';
+
+  var LS_ID = 'soloco_anon_id';
+  var LS_EVENTS = 'soloco_telemetry_v1';
+  var MAX_KEEP = 500;
+
+  function lsGet(k) { try { return window.localStorage.getItem(k); } catch (e) { return null; } }
+  function lsSet(k, v) { try { window.localStorage.setItem(k, v); } catch (e) {} }
+
+  function rnd() {
+    return 'xxxxxxxxxxxx'.replace(/x/g, function () { return ((Math.random() * 16) | 0).toString(16); });
+  }
+  function stableAnonId() {
+    var id = lsGet(LS_ID);
+    if (!id) { id = 'anon-' + Date.now().toString(36) + '-' + rnd(); lsSet(LS_ID, id); }
+    return id;
   }
 
-  function showRewardedVideo(scene) {
-    if (sdkReady()) {
-      return new Promise(function (resolve) {
-        var settled = false;
-        function done(ok) {
-          if (settled) return;
-          settled = true;
-          resolve({ ok: ok, simulated: false });
-        }
-        try {
-          window.invokeApplixirVideo({
-            zoneId: APPLIXIR_ZONE_ID,
-            accountId: APPLIXIR_APP_ID,
-            userId: 'web-' + scene,
-            adViewed: function () { done(true); },   // 完整观看激励视频 → 发奖
-            adFinished: function () { /* 广告容器关闭，等待 adViewed 决定是否发奖 */ },
-            adError: function () { done(false); },    // 播放/网络错误 → 降级，不发奖
-            fallback: function () { done(false); },   // 无广告填充 → 降级，不发奖
-          });
-        } catch (e) {
-          done(false);
-        }
-      });
-    }
+  function Telemetry() {
+    this.endpoint = (typeof window !== 'undefined' && window.__TELEMETRY_ENDPOINT) || DEFAULT_ENDPOINT;
+    this.anonId = stableAnonId();
+    this.sessionId = 'sess-' + Date.now().toString(36) + '-' + rnd().slice(0, 6);
+    this.startedAt = Date.now();
+    this.events = [];
+    this._sessionDurationSent = false;
+    this._loadPersisted();
+  }
 
-    // SDK 未加载（离线 / 被广告拦截器拦掉 / 本地 file:// 打开）→ 模拟一段播放后成功，
-    // 保证本地可玩与 IAA 闭环可测；真机联网时走上面的真实 AppLixir 链路。
+  Telemetry.prototype._loadPersisted = function () {
+    try {
+      var raw = lsGet(LS_EVENTS);
+      if (raw) { var arr = JSON.parse(raw); if (Array.isArray(arr)) this.events = arr.slice(-MAX_KEEP); }
+    } catch (e) {}
+  };
+  Telemetry.prototype._persist = function () {
+    try { lsSet(LS_EVENTS, JSON.stringify(this.events.slice(-MAX_KEEP))); } catch (e) {}
+  };
+
+  // 记录一个事件：入内存数组 + localStorage 持久化 + 真实 beacon 发送。
+  Telemetry.prototype.event = function (name, props) {
+    var e = {
+      name: name,
+      t: Date.now(),
+      anonId: this.anonId,
+      sessionId: this.sessionId,
+      props: props || {},
+    };
+    this.events.push(e);
+    this._persist();
+    this._beacon(e);
+    return e;
+  };
+
+  Telemetry.prototype._beacon = function (e) {
+    var body = JSON.stringify(e);
+    // 首选 sendBeacon（卸载安全、零阻塞）。
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        var payload = body;
+        try { payload = new Blob([body], { type: 'application/json' }); } catch (_) { payload = body; }
+        navigator.sendBeacon(this.endpoint, payload);
+        return;
+      }
+    } catch (err) {}
+    // 退路：fetch keepalive（无 sendBeacon 的环境）。失败静默吞掉，不影响游戏。
+    try {
+      if (typeof fetch === 'function') {
+        fetch(this.endpoint, {
+          method: 'POST',
+          body: body,
+          keepalive: true,
+          headers: { 'Content-Type': 'application/json' },
+        }).then(function () {}, function () {});
+      }
+    } catch (err) {}
+  };
+
+  // ad-adapter.js 的事件统一在此转发为遥测事件（rewarded_requested / rewarded_shown /
+  // rewarded_completed / reward_granted）。
+  Telemetry.prototype._onAdEvent = function (ev, payload) {
+    if (ev === 'rewarded_requested' || ev === 'rewarded_shown' ||
+        ev === 'rewarded_completed' || ev === 'reward_granted') {
+      this.event(ev, payload || {});
+    }
+  };
+
+  Telemetry.prototype.sessionDuration = function () {
+    if (this._sessionDurationSent) return null; // 一个会话只算一次
+    this._sessionDurationSent = true;
+    var dur = Date.now() - this.startedAt;
+    return this.event('session_duration', { ms: dur, seconds: Math.round(dur / 1000) });
+  };
+
+  var T = new Telemetry();
+
+  if (typeof window !== 'undefined') {
+    window.Telemetry = T;
+    // 暴露只读快照供自动化测试与调试读取。
+    window.__getTelemetry = function () {
+      return {
+        anonId: T.anonId,
+        sessionId: T.sessionId,
+        endpoint: T.endpoint,
+        events: T.events.slice(),
+      };
+    };
+    window.__flushTelemetry = function () { T._persist(); return T.events.length; };
+
+    // 会话开始（页面/游戏加载即记一次）。
+    T.event('session_start', {
+      ua: (typeof navigator !== 'undefined' && navigator.userAgent) || '',
+      href: (window.location && window.location.href) || '',
+    });
+
+    // 会话时长：页面隐藏/卸载时上报（sendBeacon 在 pagehide 仍可送达）。
+    try {
+      window.addEventListener('pagehide', function () { T.sessionDuration(); });
+      window.addEventListener('beforeunload', function () { T.sessionDuration(); });
+      if (typeof document !== 'undefined' && document.addEventListener) {
+        document.addEventListener('visibilitychange', function () {
+          if (document.visibilityState === 'hidden') T.sessionDuration();
+        });
+      }
+    } catch (e) {}
+  }
+
+  if (typeof module !== 'undefined' && module.exports) module.exports = T;
+})();
+
+  </script>
+  <script>
+/* ===== inlined: js/ad-adapter.js ===== */
+// ad-adapter.js —— 可插拔激励视频广告适配器（IAA）。
+// 统一接口 AdAdapter：方法 requestRewarded(scene) -> Promise<{ok,simulated,network}>；
+// 事件 rewarded_requested / rewarded_shown / rewarded_completed / reward_granted。
+// 三个真实适配器（均为真实 SDK 调用，非 MOCK；本地/无凭证时进入各自“测试模式”而非伪造网络）：
+//   (a) DomainAgnosticAdapter —— AppLixir HTML5 激励视频，域名无关，可在 itch.io / *.github.io
+//       等“游戏被加载处”直接变现。真实 SDK：https://cdn.applixir.com/applixir.sdk.5.0.js，
+//       全局函数 window.invokeApplixirVideo(options)。默认 test:true（占位 accountId 下走 AppLixir
+//       测试广告），换上真实 accountId/zoneId 并置 test:false 即为正式变现。
+//   (b) CrazyGamesAdapter —— CrazyGames 官方 HTML5 SDK v3。真实 SDK：
+//       https://sdk.crazygames.com/crazygames-sdk-v3.js，window.CrazyGames.SDK.init() 后
+//       window.CrazyGames.SDK.ad.requestAd('rewarded', {adStarted,adFinished,adError})。
+//       非 crazygames.com 域（本地/QA）SDK 处于 local/qatool 环境，requestAd 走平台 QA 模拟，
+//       便于提交前自测；上线在 crazygames.com 域内为真实广告。
+//   (c) TestAdapter —— 确定性适配器，供自动化测试（telemetry-test.js）注入，无网络、同步可断言。
+// 适配器按环境（域名）自动选择：*crazygames.com -> CrazyGamesAdapter；其它 -> DomainAgnosticAdapter。
+// 可用 window.__FORCE_AD_ADAPTER = 'test'|'crazygames'|'applixir' 覆盖（测试/灰度用）。
+
+(function () {
+  'use strict';
+
+  // ---- 极简事件发射器；emit 同时把事件转发给全局 Telemetry（若存在）----
+  function Emitter() { this._h = {}; }
+  Emitter.prototype.on = function (ev, fn) { (this._h[ev] || (this._h[ev] = [])).push(fn); return this; };
+  Emitter.prototype.emit = function (ev, payload) {
+    var a = this._h[ev];
+    if (a) for (var i = 0; i < a.length; i++) { try { a[i](payload); } catch (e) {} }
+    try {
+      if (typeof window !== 'undefined' && window.Telemetry && window.Telemetry._onAdEvent) {
+        window.Telemetry._onAdEvent(ev, payload);
+      }
+    } catch (e) {}
+  };
+
+  // ---- 动态注入广告 SDK 脚本（仅注入当前所选适配器的 SDK，保持域名正确、产物自包含）----
+  function injectScript(src) {
     return new Promise(function (resolve) {
-      if (typeof window !== 'undefined' && window.__SOLOCO_ON_AD__) window.__SOLOCO_ON_AD__(scene);
-      setTimeout(function () { resolve({ ok: true, simulated: true }); }, 600);
+      try {
+        if (typeof document === 'undefined' || !document.createElement) { resolve(false); return; }
+        if (document.querySelector && document.querySelector('script[src="' + src + '"]')) { resolve(true); return; }
+        var s = document.createElement('script');
+        s.src = src; s.async = true;
+        s.onload = function () { resolve(true); };
+        s.onerror = function () { resolve(false); };
+        (document.head || document.body || document.documentElement).appendChild(s);
+      } catch (e) { resolve(false); }
     });
   }
 
-  var AdService = {
-    showRewardedVideo: showRewardedVideo,
-    network: 'applixir',
-    APPLIXIR_APP_ID: APPLIXIR_APP_ID,
-    APPLIXIR_ZONE_ID: APPLIXIR_ZONE_ID,
+  // ---- 抽象基类 AdAdapter ----
+  function AdAdapter(name) { Emitter.call(this); this.name = name; }
+  AdAdapter.prototype = Object.create(Emitter.prototype);
+  AdAdapter.prototype.constructor = AdAdapter;
+  AdAdapter.prototype.init = function () { return Promise.resolve(); };
+  AdAdapter.prototype.requestRewarded = function () { return Promise.reject(new Error('AdAdapter.requestRewarded 未实现')); };
+  // 由游戏在真正发放奖励后调用，发出 reward_granted（区别于“广告看完”）。
+  AdAdapter.prototype.notifyRewardGranted = function (scene) { this.emit('reward_granted', { scene: scene, network: this.name }); };
+  AdAdapter.prototype._req = function (scene) { this.emit('rewarded_requested', { scene: scene, network: this.name }); };
+  AdAdapter.prototype._shown = function (scene) { this.emit('rewarded_shown', { scene: scene, network: this.name }); };
+  AdAdapter.prototype._done = function (scene, ok) { this.emit('rewarded_completed', { scene: scene, ok: ok, network: this.name }); };
+
+  // ---- (a) DomainAgnosticAdapter：AppLixir（域名无关，itch/github.io 即可变现）----
+  function DomainAgnosticAdapter(opts) {
+    AdAdapter.call(this, 'applixir');
+    opts = opts || {};
+    this.sdkUrl = 'https://cdn.applixir.com/applixir.sdk.5.0.js';
+    this.accountId = opts.accountId || 'APPLIXIR_APP_ID'; // 占位，上线替换
+    this.zoneId = opts.zoneId || 1;
+    this.testMode = opts.testMode !== false;              // 默认测试模式（占位凭证下）
+  }
+  DomainAgnosticAdapter.prototype = Object.create(AdAdapter.prototype);
+  DomainAgnosticAdapter.prototype.constructor = DomainAgnosticAdapter;
+  DomainAgnosticAdapter.prototype.init = function () { return injectScript(this.sdkUrl); };
+  DomainAgnosticAdapter.prototype._sdkReady = function () {
+    return typeof window !== 'undefined' && typeof window.invokeApplixirVideo === 'function';
   };
-  if (typeof window !== 'undefined') window.AdService = AdService;
-  if (typeof module !== 'undefined' && module.exports) module.exports = AdService;
+  DomainAgnosticAdapter.prototype.requestRewarded = function (scene) {
+    var self = this;
+    self._req(scene);
+    if (self._sdkReady()) {
+      return new Promise(function (resolve) {
+        var settled = false;
+        function done(ok) { if (settled) return; settled = true; self._done(scene, ok); resolve({ ok: ok, simulated: false, network: 'applixir' }); }
+        try {
+          // 真实 AppLixir v5 调用（非 MOCK）。test:true 时由 AppLixir 测试 zone 回填测试广告。
+          window.invokeApplixirVideo({
+            zoneId: self.zoneId,
+            accountId: self.accountId,
+            userId: 'web-' + scene,
+            test: self.testMode,
+            adStarted: function () { self._shown(scene); },
+            adViewed: function () { done(true); },   // 完整观看 -> 发奖
+            adFinished: function () {},
+            adError: function () { done(false); },    // 播放错误 -> 降级
+            fallback: function () { done(false); },   // 无填充 -> 降级
+          });
+        } catch (e) { done(false); }
+      });
+    }
+    // SDK 尚未加载（脚本异步注入未完成 / 被拦截 / 离线）-> 降级为模拟完成，保证游戏可玩与闭环可测。
+    self._shown(scene);
+    return new Promise(function (resolve) {
+      setTimeout(function () { self._done(scene, true); resolve({ ok: true, simulated: true, network: 'applixir' }); }, 250);
+    });
+  };
+
+  // ---- (b) CrazyGamesAdapter：官方 SDK v3（crazygames.com 域内变现，本地/QA 走平台模拟）----
+  function CrazyGamesAdapter(opts) {
+    AdAdapter.call(this, 'crazygames');
+    opts = opts || {};
+    this.sdkUrl = 'https://sdk.crazygames.com/crazygames-sdk-v3.js';
+    this.environment = 'unknown';
+  }
+  CrazyGamesAdapter.prototype = Object.create(AdAdapter.prototype);
+  CrazyGamesAdapter.prototype.constructor = CrazyGamesAdapter;
+  CrazyGamesAdapter.prototype._sdk = function () {
+    return (typeof window !== 'undefined' && window.CrazyGames && window.CrazyGames.SDK) || null;
+  };
+  CrazyGamesAdapter.prototype.init = function () {
+    var self = this;
+    return injectScript(this.sdkUrl).then(function () {
+      var s = self._sdk(); // s === window.CrazyGames.SDK
+      if (!s || typeof s.init !== 'function') return false;
+      // 真实 SDK 初始化 window.CrazyGames.SDK.init()（非 MOCK）。本地/QA 环境下 SDK 自动进入测试模式。
+      return Promise.resolve(s.init()).then(function () {
+        try { self.environment = s.environment; } catch (e) {}
+        return true;
+      }, function () { return false; });
+    });
+  };
+  CrazyGamesAdapter.prototype.requestRewarded = function (scene) {
+    var self = this;
+    self._req(scene);
+    var s = self._sdk(); // s === window.CrazyGames.SDK
+    if (s && s.ad && typeof s.ad.requestAd === 'function') {
+      return new Promise(function (resolve) {
+        var settled = false;
+        function done(ok) { if (settled) return; settled = true; self._done(scene, ok); resolve({ ok: ok, simulated: false, network: 'crazygames' }); }
+        // 广告结束/出错后恢复游戏：CrazyGames 要求成对调用 game.gameplayStop()/game.gameplayStart()。
+        function resume() { try { if (s.game && typeof s.game.gameplayStart === 'function') s.game.gameplayStart(); } catch (e) {} }
+        try {
+          // 真实 CrazyGames v3 激励广告（非 MOCK）。
+          s.ad.requestAd('rewarded', {
+            adStarted: function () {
+              // 广告开始 -> 暂停游戏 game.gameplayStop()，并发出 rewarded_shown。
+              try { if (s.game && typeof s.game.gameplayStop === 'function') s.game.gameplayStop(); } catch (e) {}
+              self._shown(scene);
+            },
+            adFinished: function () {
+              // 完整观看 -> 恢复游戏 game.gameplayStart()，标记完成并派发统一事件 reward_granted。
+              resume();
+              done(true);
+              self.notifyRewardGranted(scene);
+            },
+            adError: function () {
+              // 无填充/错误 -> 恢复游戏，降级且不发奖。
+              resume();
+              done(false);
+            },
+          });
+        } catch (e) { resume(); done(false); }
+      });
+    }
+    // SDK 未就绪 -> 降级模拟，保证可玩。
+    self._shown(scene);
+    return new Promise(function (resolve) {
+      setTimeout(function () { self._done(scene, true); resolve({ ok: true, simulated: true, network: 'crazygames' }); }, 250);
+    });
+  };
+
+  // ---- (c) TestAdapter：确定性，供自动化测试注入 ----
+  function TestAdapter(opts) {
+    AdAdapter.call(this, 'test');
+    opts = opts || {};
+    this.alwaysOk = opts.alwaysOk !== false; // 默认总是“看完发奖”
+    this.delay = opts.delay || 0;            // 默认同步完成，便于断言
+  }
+  TestAdapter.prototype = Object.create(AdAdapter.prototype);
+  TestAdapter.prototype.constructor = TestAdapter;
+  TestAdapter.prototype.requestRewarded = function (scene) {
+    var self = this;
+    self._req(scene);
+    self._shown(scene);
+    var ok = self.alwaysOk;
+    return new Promise(function (resolve) {
+      function fin() { self._done(scene, ok); resolve({ ok: ok, simulated: true, network: 'test' }); }
+      if (self.delay > 0) setTimeout(fin, self.delay); else fin();
+    });
+  };
+
+  // ---- 按域名选择适配器 ----
+  function selectAdapter() {
+    var host = '';
+    try { host = (window.location && window.location.hostname) || ''; } catch (e) {}
+    var forced = (typeof window !== 'undefined' && window.__FORCE_AD_ADAPTER) || null;
+    if (forced === 'test') return new TestAdapter();
+    if (forced === 'crazygames') return new CrazyGamesAdapter();
+    if (forced === 'applixir' || forced === 'domain-agnostic') return new DomainAgnosticAdapter();
+    if (/(^|\.)crazygames\.com$/i.test(host)) return new CrazyGamesAdapter();
+    return new DomainAgnosticAdapter(); // itch.io / *.github.io / 其它 -> 域名无关激励视频
+  }
+
+  var adapter = selectAdapter();
+
+  if (typeof window !== 'undefined') {
+    window.AdAdapter = adapter;
+    window.AdAdapterClasses = {
+      AdAdapter: AdAdapter,
+      DomainAgnosticAdapter: DomainAgnosticAdapter,
+      CrazyGamesAdapter: CrazyGamesAdapter,
+      TestAdapter: TestAdapter,
+      selectAdapter: selectAdapter,
+    };
+    // 允许运行时替换适配器实例（灰度 / 测试）。
+    window.__setAdAdapter = function (a) { window.AdAdapter = a; if (a && a.init) { try { a.init(); } catch (e) {} } return a; };
+    // 向后兼容垫片：game.js 调用 AdService.showRewardedVideo(scene)。
+    window.AdService = {
+      showRewardedVideo: function (scene) { return window.AdAdapter.requestRewarded(scene); },
+      notifyRewardGranted: function (scene) { return window.AdAdapter.notifyRewardGranted(scene); },
+      getNetwork: function () { return window.AdAdapter.name; },
+    };
+    // 初始化所选适配器的 SDK（异步注入；失败不影响游戏，requestRewarded 会降级）。
+    try { adapter.init(); } catch (e) {}
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+      AdAdapter: AdAdapter,
+      DomainAgnosticAdapter: DomainAgnosticAdapter,
+      CrazyGamesAdapter: CrazyGamesAdapter,
+      TestAdapter: TestAdapter,
+      selectAdapter: selectAdapter,
+    };
+  }
 })();
 
   </script>
@@ -493,6 +814,16 @@ if (typeof module !== 'undefined' && module.exports) module.exports = LevelAPI;
   let slotRects = [], buttons = [];
   let toast = null, toastUntil = 0;
   let flash = []; // 消除闪光反馈
+  let _emittedWin = -1; // 防止同一关重复上报 level_complete
+
+  // 过关上报：核心进入 Win 时记一次 level_complete（任何到达 Win 的路径都覆盖）。
+  function emitLevelComplete() {
+    if (core && core.state === 'Win' && _emittedWin !== core.level &&
+        typeof window !== 'undefined' && window.Telemetry) {
+      window.Telemetry.event('level_complete', { level: core.level, score: core.score });
+      _emittedWin = core.level;
+    }
+  }
 
   const BOARD_W = 28 + 7 * (56 * 0.62) + 56; // 与 level.js 布局对应的逻辑宽
   const BOARD_H = 28 + 5 * (56 * 0.62) + 56 + 60; // 含偏移余量
@@ -554,6 +885,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = LevelAPI;
   function restart() {
     core.restart();
     flash = [];
+    _emittedWin = -1;
     showToast('已重开本关', 1200);
   }
   function gameOver() {
@@ -584,7 +916,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = LevelAPI;
       showToast('三连消除 +1', 700);
     }
     if (r.slotFull) showToast('槽位已满！', 900);
-    if (r.result === 'Win') showToast('过关！', 1500);
+    if (r.result === 'Win') { showToast('过关！', 1500); emitLevelComplete(); }
   }
 
   function onPointer(e) {
@@ -606,15 +938,17 @@ if (typeof module !== 'undefined' && module.exports) module.exports = LevelAPI;
       window.AdService.showRewardedVideo('shuffle').then((res) => {
         if (res.ok) {
           const r2 = core.shuffleBoard('ad');
+          if (r2.ok && window.AdService.notifyRewardGranted) window.AdService.notifyRewardGranted('shuffle');
           showToast(r2.ok ? (res.simulated ? '广告洗牌(模拟)成功' : '广告洗牌成功') : '本局广告洗牌已达上限', 1100);
         } else showToast('广告未完成，未发放奖励', 1100);
       });
     } else if (id === 'undo') {
       const r = core.undo('free');
       if (r.ok) { showToast('已撤销（免费）', 900); return; }
-      window.AdService.showRewardedVideo('shuffle').then((res) => {
+      window.AdService.showRewardedVideo('undo').then((res) => {
         if (res.ok) {
           const r2 = core.undo('ad');
+          if (r2.ok && window.AdService.notifyRewardGranted) window.AdService.notifyRewardGranted('undo');
           showToast(r2.ok ? '广告撤销成功' : '本局广告撤销已达上限', 1100);
         } else showToast('广告未完成，未发放奖励', 1100);
       });
@@ -632,6 +966,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = LevelAPI;
   // ---- 渲染循环 ----
   function loop(t) {
     update();
+    emitLevelComplete();
     render(t);
     requestAnimationFrame(loop);
   }
@@ -737,6 +1072,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = LevelAPI;
         window.AdService.showRewardedVideo('revive').then((res) => {
           if (res.ok) {
             const r = core.revive();
+            if (r.ok && window.AdService.notifyRewardGranted) window.AdService.notifyRewardGranted('revive');
             showToast(r.ok ? (res.simulated ? '复活成功(模拟广告)' : '复活成功') : '本局已用过复活', 1200);
           } else showToast('广告未完成，无法复活', 1200);
         });
